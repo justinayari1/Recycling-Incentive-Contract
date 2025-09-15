@@ -6,6 +6,8 @@
 (define-constant err-insufficient-balance (err u104))
 (define-constant err-invalid-material (err u105))
 (define-constant err-minimum-threshold (err u106))
+(define-constant err-milestone-not-found (err u107))
+(define-constant err-milestone-already-achieved (err u108))
 
 (define-data-var contract-active bool true)
 (define-data-var total-recycled uint u0)
@@ -47,7 +49,38 @@
     bool
 )
 
+(define-map milestone-thresholds
+    uint
+    {
+        name: (string-ascii 30),
+        recycling-amount: uint,
+        reward-multiplier: uint,
+        bonus-points: uint,
+    }
+)
+
+(define-map user-achievements
+    {
+        user: principal,
+        milestone-id: uint,
+    }
+    {
+        achieved-at: uint,
+        points-earned: uint,
+    }
+)
+
+(define-map user-milestone-progress
+    principal
+    {
+        highest-achieved: uint,
+        total-milestones: uint,
+        multiplier-active: bool,
+    }
+)
+
 (define-data-var next-session-id uint u1)
+(define-data-var next-milestone-id uint u1)
 
 (define-private (is-contract-owner)
     (is-eq tx-sender contract-owner)
@@ -63,6 +96,19 @@
     )
     (let ((rate (get-material-rate material)))
         (* amount rate)
+    )
+)
+
+(define-private (calculate-reward-with-multiplier
+        (material (string-ascii 20))
+        (amount uint)
+        (user principal)
+    )
+    (let (
+            (base-reward (calculate-reward-points material amount))
+            (multiplier (get-active-multiplier user))
+        )
+        (/ (* base-reward multiplier) u100)
     )
 )
 
@@ -82,6 +128,38 @@
     (default-to false (map-get? verified-recyclers user))
 )
 
+(define-private (get-user-milestone-progress (user principal))
+    (default-to {
+        highest-achieved: u0,
+        total-milestones: u0,
+        multiplier-active: false,
+    }
+        (map-get? user-milestone-progress user)
+    )
+)
+
+(define-private (has-achieved-milestone
+        (user principal)
+        (milestone-id uint)
+    )
+    (is-some (map-get? user-achievements {
+        user: user,
+        milestone-id: milestone-id,
+    }))
+)
+
+(define-private (get-active-multiplier (user principal))
+    (let ((progress (get-user-milestone-progress user)))
+        (if (get multiplier-active progress)
+            (match (map-get? milestone-thresholds (get highest-achieved progress))
+                milestone-data (get reward-multiplier milestone-data)
+                u100
+            )
+            u100
+        )
+    )
+)
+
 (define-public (initialize-contract)
     (begin
         (asserts! (is-contract-owner) err-owner-only)
@@ -91,6 +169,10 @@
         (try! (set-material-rate "paper" u3))
         (try! (set-material-rate "electronics" u20))
         (try! (set-material-rate "organic" u2))
+        (try! (set-milestone "Eco Starter" u100 u110 u50))
+        (try! (set-milestone "Green Warrior" u500 u125 u200))
+        (try! (set-milestone "Recycling Champion" u1000 u150 u500))
+        (try! (set-milestone "Earth Guardian" u2500 u200 u1500))
         (ok true)
     )
 )
@@ -128,6 +210,94 @@
     )
 )
 
+(define-public (set-milestone
+        (name (string-ascii 30))
+        (recycling-amount uint)
+        (reward-multiplier uint)
+        (bonus-points uint)
+    )
+    (let ((milestone-id (var-get next-milestone-id)))
+        (asserts! (is-contract-owner) err-owner-only)
+        (asserts! (> recycling-amount u0) err-invalid-amount)
+        (asserts! (> reward-multiplier u0) err-invalid-amount)
+        (map-set milestone-thresholds milestone-id {
+            name: name,
+            recycling-amount: recycling-amount,
+            reward-multiplier: reward-multiplier,
+            bonus-points: bonus-points,
+        })
+        (var-set next-milestone-id (+ milestone-id u1))
+        (ok milestone-id)
+    )
+)
+
+(define-public (check-user-milestones)
+    (begin
+        (asserts! (var-get contract-active) err-owner-only)
+        (ok true)
+    )
+)
+
+(define-private (check-milestone-achievements
+        (user principal)
+        (recycling-total uint)
+        (timestamp uint)
+    )
+    (let (
+            (progress (get-user-milestone-progress user))
+            (current-balance (get-user-balance user))
+        )
+        (check-single-milestone user u1 recycling-total timestamp current-balance)
+        (check-single-milestone user u2 recycling-total timestamp current-balance)
+        (check-single-milestone user u3 recycling-total timestamp current-balance)
+        (check-single-milestone user u4 recycling-total timestamp current-balance)
+        (ok true)
+    )
+)
+
+(define-private (check-single-milestone
+        (user principal)
+        (milestone-id uint)
+        (recycling-total uint)
+        (timestamp uint)
+        (current-balance uint)
+    )
+    (match (map-get? milestone-thresholds milestone-id)
+        milestone-data (if (and
+                (>= recycling-total (get recycling-amount milestone-data))
+                (not (has-achieved-milestone user milestone-id))
+            )
+            (let (
+                    (bonus-points (get bonus-points milestone-data))
+                    (progress (get-user-milestone-progress user))
+                )
+                (map-set user-achievements {
+                    user: user,
+                    milestone-id: milestone-id,
+                } {
+                    achieved-at: timestamp,
+                    points-earned: bonus-points,
+                })
+                (map-set user-balances user (+ current-balance bonus-points))
+                (map-set user-milestone-progress user {
+                    highest-achieved: (if (> milestone-id (get highest-achieved progress))
+                        milestone-id
+                        (get highest-achieved progress)
+                    ),
+                    total-milestones: (+ (get total-milestones progress) u1),
+                    multiplier-active: true,
+                })
+                (var-set total-rewards-issued
+                    (+ (var-get total-rewards-issued) bonus-points)
+                )
+                true
+            )
+            true
+        )
+        true
+    )
+)
+
 (define-public (submit-recycling-session
         (material (string-ascii 20))
         (amount uint)
@@ -135,9 +305,10 @@
     (let (
             (session-id (var-get next-session-id))
             (user-session-count (get-user-session-count tx-sender))
-            (reward-points (calculate-reward-points material amount))
+            (reward-points (calculate-reward-with-multiplier material amount tx-sender))
             (current-balance (get-user-balance tx-sender))
             (current-total (get-user-total-recycled tx-sender))
+            (new-total (+ current-total amount))
             (current-timestamp (unwrap! (get-stacks-block-info? time (- stacks-block-height u1))
                 err-not-found
             ))
@@ -161,7 +332,7 @@
         })
 
         (map-set user-balances tx-sender (+ current-balance reward-points))
-        (map-set user-total-recycled tx-sender (+ current-total amount))
+        (map-set user-total-recycled tx-sender new-total)
         (map-set user-session-counter tx-sender (+ user-session-count u1))
 
         (var-set next-session-id (+ session-id u1))
@@ -348,5 +519,74 @@
                 u0
             ),
         })
+    )
+)
+
+(define-read-only (get-milestone-details (milestone-id uint))
+    (ok (map-get? milestone-thresholds milestone-id))
+)
+
+(define-read-only (get-user-achievement
+        (user principal)
+        (milestone-id uint)
+    )
+    (ok (map-get? user-achievements {
+        user: user,
+        milestone-id: milestone-id,
+    }))
+)
+
+(define-read-only (get-user-milestone-status (user principal))
+    (let (
+            (progress (get-user-milestone-progress user))
+            (user-stats (unwrap-panic (get-user-stats user)))
+            (user-recycled-total (get total-recycled user-stats))
+        )
+        (ok {
+            progress: progress,
+            current-multiplier: (get-active-multiplier user),
+            next-milestone: (get-next-milestone-target user user-recycled-total),
+            achievements-unlocked: (list
+                (has-achieved-milestone user u1)
+                (has-achieved-milestone user u2)
+                (has-achieved-milestone user u3)
+                (has-achieved-milestone user u4)
+            ),
+        })
+    )
+)
+
+(define-private (get-next-milestone-target
+        (user principal)
+        (current-total uint)
+    )
+    (if (< current-total u100)
+        (some {
+            id: u1,
+            target: u100,
+            name: "Eco Starter",
+        })
+        (if (< current-total u500)
+            (some {
+                id: u2,
+                target: u500,
+                name: "Green Warrior",
+            })
+            (if (< current-total u1000)
+                (some {
+                    id: u3,
+                    target: u1000,
+                    name: "Recycling Champion",
+                })
+                (if (< current-total u2500)
+                    (some {
+                        id: u4,
+                        target: u2500,
+                        name: "Earth Guardian",
+                    })
+                    none
+                )
+            )
+        )
     )
 )
