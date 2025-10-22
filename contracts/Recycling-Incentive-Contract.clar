@@ -590,3 +590,147 @@
         )
     )
 )
+
+;; --------------------------------
+;; Streaks/Consistency Reward Module (Clarity v3)
+;; --------------------------------
+
+(define-constant BLOCKS-PER-DAY u10)
+(define-constant ERR-STREAK-ALREADY-RECORDED (err u4001))
+(define-constant ERR-STREAK-ALREADY-CLAIMED (err u4002))
+(define-constant ERR-STREAK-NON-ELIGIBLE (err u4003))
+
+(define-map user-streaks
+    principal
+    {
+        last-day: uint,
+        current-streak: uint,
+        best-streak: uint,
+        total-days: uint,
+    }
+)
+
+(define-map streak-claims
+    principal
+    { last-claimed-day: uint }
+)
+
+(define-read-only (current-day-index)
+    (/ stacks-block-height BLOCKS-PER-DAY)
+)
+
+(define-read-only (get-streak (user principal))
+    (map-get? user-streaks user)
+)
+
+(define-read-only (compute-streak-bonus (streak uint))
+    (if (<= streak u2) u1
+        (if (<= streak u6) u3
+            (if (<= streak u13) u7
+                (if (<= streak u29) u15 u50)
+            )
+        )
+    )
+)
+
+(define-public (record-streak)
+    (let (
+            (today (current-day-index))
+        )
+        (asserts! (var-get contract-active) err-owner-only)
+        (match (map-get? user-streaks tx-sender)
+            streak
+                (let (
+                        (last (get last-day streak))
+                        (cur (get current-streak streak))
+                        (best (get best-streak streak))
+                        (total (get total-days streak))
+                        (delta (- today last))
+                    )
+                    (asserts! (not (is-eq delta u0)) ERR-STREAK-ALREADY-RECORDED)
+                    (let (
+                            (new-cur (if (is-eq delta u1) (+ cur u1) u1))
+                            (new-best (if (> new-cur best) new-cur best))
+                            (new-total (+ total u1))
+                        )
+                        (map-set user-streaks tx-sender {
+                            last-day: today,
+                            current-streak: new-cur,
+                            best-streak: new-best,
+                            total-days: new-total,
+                        })
+                        (ok {
+                            day: today,
+                            current-streak: new-cur,
+                            best-streak: new-best,
+                            total-days: new-total,
+                        })
+                    )
+                )
+            (begin
+                (map-set user-streaks tx-sender {
+                    last-day: today,
+                    current-streak: u1,
+                    best-streak: u1,
+                    total-days: u1,
+                })
+                (ok {
+                    day: today,
+                    current-streak: u1,
+                    best-streak: u1,
+                    total-days: u1,
+                })
+            )
+        )
+    )
+)
+
+(define-public (claim-streak-bonus)
+    (let (
+            (today (current-day-index))
+        )
+        (asserts! (var-get contract-active) err-owner-only)
+        (match (map-get? user-streaks tx-sender)
+            streak
+                (let (
+                        (claim-data (map-get? streak-claims tx-sender))
+                        (last-claimed (match claim-data
+                            data (get last-claimed-day data)
+                            u0
+                        ))
+                        (streak-len (get current-streak streak))
+                        (current-balance (get-user-balance tx-sender))
+                    )
+                    (asserts! (not (is-eq last-claimed today)) ERR-STREAK-ALREADY-CLAIMED)
+                    (let ((amount (compute-streak-bonus streak-len)))
+                        (asserts! (> amount u0) ERR-STREAK-NON-ELIGIBLE)
+                        (map-set user-balances tx-sender (+ current-balance amount))
+                        (map-set streak-claims tx-sender { last-claimed-day: today })
+                        (var-set total-rewards-issued (+ (var-get total-rewards-issued) amount))
+                        (ok amount)
+                    )
+                )
+            ERR-STREAK-NON-ELIGIBLE
+        )
+    )
+)
+
+(define-read-only (get-streak-stats (user principal))
+    (let (
+            (streak-data (get-streak user))
+            (claim-data (map-get? streak-claims user))
+        )
+        (ok {
+            streak: streak-data,
+            last-claimed-day: (match claim-data
+                data (get last-claimed-day data)
+                u0
+            ),
+            current-day: (current-day-index),
+            potential-bonus: (match streak-data
+                data (compute-streak-bonus (get current-streak data))
+                u0
+            ),
+        })
+    )
+)
