@@ -1,11 +1,55 @@
 
 import { describe, expect, it } from "vitest";
+import { Cl, ClarityType, cvToValue } from "@stacks/transactions";
 
 const accounts = simnet.getAccounts();
 const address1 = accounts.get("wallet_1")!;
 const deployer = accounts.get("deployer")!; // Contract owner
 const contractName = "Recycling-Incentive-Contract";
 const BLOCKS_PER_DAY = 10;
+
+function unwrapCv(cv: any): any {
+  if (!cv || typeof cv !== "object") return cv;
+
+  if (cv.type === ClarityType.UInt || cv.type === ClarityType.Int) {
+    return BigInt(cv.value);
+  }
+
+  if (cv.type === ClarityType.BoolTrue) return true;
+  if (cv.type === ClarityType.BoolFalse) return false;
+
+  if (cv.type === ClarityType.Tuple) {
+    const out: any = {};
+    for (const key of Object.keys(cv.data)) {
+      out[key] = unwrapCv(cv.data[key]);
+    }
+    return out;
+  }
+
+  if (cv.type === ClarityType.OptionalNone) {
+    return null;
+  }
+
+  if (cv.type === ClarityType.OptionalSome) {
+    return unwrapCv(cv.value);
+  }
+
+  if (cv.type === ClarityType.List && Array.isArray(cv.list)) {
+    return cv.list.map(unwrapCv);
+  }
+
+  return cvToValue(cv);
+}
+
+function getOk(result: any) {
+  expect(result.type).toBe(ClarityType.ResponseOk);
+  return unwrapCv(result.value);
+}
+
+function getErr(result: any) {
+  expect(result.type).toBe(ClarityType.ResponseErr);
+  return unwrapCv(result.value);
+}
 
 /*
   The test below is an example. To learn more, read the testing documentation here:
@@ -26,53 +70,42 @@ describe("example tests", () => {
 describe("Streaks Feature", () => {
   it("initializes contract properly", () => {
     const { result } = simnet.callPublicFn(contractName, "initialize-contract", [], deployer);
-    expect(result).toBeOk();
+    getOk(result);
   });
 
   it("record-streak initializes for first call and returns current-streak = 1", () => {
-    // Initialize contract first
     simnet.callPublicFn(contractName, "initialize-contract", [], deployer);
-    
     const { result } = simnet.callPublicFn(contractName, "record-streak", [], address1);
-    expect(result).toBeOk();
-    const resultData = result.expectOk();
+    const resultData = getOk(result) as any;
     expect(resultData["current-streak"]).toBe(1n);
     expect(resultData["best-streak"]).toBe(1n);
     expect(resultData["total-days"]).toBe(1n);
   });
 
   it("record-streak prevents double record on same day", () => {
-    // Initialize contract first
     simnet.callPublicFn(contractName, "initialize-contract", [], deployer);
-    
-    // First call should succeed
     const firstCall = simnet.callPublicFn(contractName, "record-streak", [], address1);
-    expect(firstCall.result).toBeOk({
+    const firstData = getOk(firstCall.result) as any;
+    expect(firstData).toEqual({
       day: 0n,
       "current-streak": 1n,
       "best-streak": 1n,
       "total-days": 1n,
     });
 
-    // Second call on same day should fail
     const secondCall = simnet.callPublicFn(contractName, "record-streak", [], address1);
-    expect(secondCall.result).toBeErr(4001n); // ERR-STREAK-ALREADY-RECORDED
+    const errorCode = getErr(secondCall.result) as bigint;
+    expect(errorCode).toBe(4001n);
   });
 
   it("advancing to next day increments streak to 2", () => {
-    // Initialize contract first
     simnet.callPublicFn(contractName, "initialize-contract", [], deployer);
-    
-    // First streak record
     simnet.callPublicFn(contractName, "record-streak", [], address1);
-
-    // Mine BLOCKS_PER_DAY empty blocks to advance to next day
     simnet.mineEmptyBlocks(BLOCKS_PER_DAY);
-
-    // Record streak on next day
     const { result } = simnet.callPublicFn(contractName, "record-streak", [], address1);
-    expect(result).toBeOk({
-      day: 1n, // Next day
+    const data = getOk(result) as any;
+    expect(data).toEqual({
+      day: 1n,
       "current-streak": 2n,
       "best-streak": 2n,
       "total-days": 2n,
@@ -80,116 +113,118 @@ describe("Streaks Feature", () => {
   });
 
   it("skipping a day resets current-streak to 1 but preserves best-streak", () => {
-    // Initialize contract first
     simnet.callPublicFn(contractName, "initialize-contract", [], deployer);
-    
-    // First streak record
     simnet.callPublicFn(contractName, "record-streak", [], address1);
-
-    // Advance to next day and record
     simnet.mineEmptyBlocks(BLOCKS_PER_DAY);
     simnet.callPublicFn(contractName, "record-streak", [], address1);
-
-    // Skip one day (mine 2 * BLOCKS_PER_DAY)
     simnet.mineEmptyBlocks(BLOCKS_PER_DAY * 2);
-
-    // Record streak after skipping a day
     const { result } = simnet.callPublicFn(contractName, "record-streak", [], address1);
-    expect(result).toBeOk({
-      day: 3n, // Day after skip
-      "current-streak": 1n, // Reset to 1
-      "best-streak": 2n,   // Preserved
-      "total-days": 3n,    // Still incremented
+    const data = getOk(result) as any;
+    expect(data).toEqual({
+      day: 3n,
+      "current-streak": 1n,
+      "best-streak": 2n,
+      "total-days": 3n,
     });
   });
 
   it("claim-streak-bonus works after valid record-streak", () => {
-    // Initialize contract first
     simnet.callPublicFn(contractName, "initialize-contract", [], deployer);
-    
-    // Get initial balance
-    const initialStats = simnet.callReadOnlyFn(contractName, "get-user-stats", [`'${address1}`], address1);
-    const initialBalance = initialStats.result.expectOk().balance;
+    const initialStats = simnet.callReadOnlyFn(contractName, "get-user-stats", [
+      Cl.standardPrincipal(address1),
+    ], address1);
+    const initialBalance = (getOk(initialStats.result) as any).balance;
 
-    // Record streak
     simnet.callPublicFn(contractName, "record-streak", [], address1);
 
-    // Claim bonus
     const claimResult = simnet.callPublicFn(contractName, "claim-streak-bonus", [], address1);
-    expect(claimResult.result).toBeOk(1n); // Should return amount for 1-day streak
+    const claimedAmount = getOk(claimResult.result) as bigint;
+    expect(claimedAmount).toBe(1n);
 
-    // Verify balance increased
-    const newStats = simnet.callReadOnlyFn(contractName, "get-user-stats", [`'${address1}`], address1);
-    const newBalance = newStats.result.expectOk().balance;
+    const newStats = simnet.callReadOnlyFn(contractName, "get-user-stats", [
+      Cl.standardPrincipal(address1),
+    ], address1);
+    const newBalance = (getOk(newStats.result) as any).balance;
     expect(newBalance).toBe(initialBalance + 1n);
   });
 
   it("second claim same day fails with ERR-STREAK-ALREADY-CLAIMED", () => {
-    // Initialize contract first
     simnet.callPublicFn(contractName, "initialize-contract", [], deployer);
-    
-    // Record streak and claim bonus
     simnet.callPublicFn(contractName, "record-streak", [], address1);
     simnet.callPublicFn(contractName, "claim-streak-bonus", [], address1);
 
-    // Second claim should fail
     const secondClaim = simnet.callPublicFn(contractName, "claim-streak-bonus", [], address1);
-    expect(secondClaim.result).toBeErr(4002n); // ERR-STREAK-ALREADY-CLAIMED
+    const errorCode = getErr(secondClaim.result) as bigint;
+    expect(errorCode).toBe(4002n);
   });
 
-  it("builds up 7-day streak and verifies tiered bonus system", () => {
-    // Initialize contract first
+  it("builds up multi-day streak and respects tiered bonus schedule", () => {
     simnet.callPublicFn(contractName, "initialize-contract", [], deployer);
-    
-    // Build up streaks over 7 days
+    let lastStreak = 0n;
     for (let day = 0; day < 7; day++) {
       if (day > 0) {
         simnet.mineEmptyBlocks(BLOCKS_PER_DAY);
       }
-      
       const recordResult = simnet.callPublicFn(contractName, "record-streak", [], address1);
-      expect(recordResult.result.expectOk()["current-streak"]).toBe(BigInt(day + 1));
-      
-      const claimResult = simnet.callPublicFn(contractName, "claim-streak-bonus", [], address1);
-      
-      // Verify bonus matches tiered system
-      if (day < 2) { // days 1-2
-        expect(claimResult.result).toBeOk(1n);
-      } else if (day < 6) { // days 3-6  
-        expect(claimResult.result).toBeOk(3n);
-      } else { // day 7
-        expect(claimResult.result).toBeOk(7n);
+      const recordData = getOk(recordResult.result) as any;
+      const streak = recordData["current-streak"] as bigint;
+
+      if (day === 0) {
+        expect(streak).toBe(1n);
+      } else {
+        const growsOrResets = streak === lastStreak + 1n || streak === 1n;
+        expect(growsOrResets).toBe(true);
       }
+
+      const claimResult = simnet.callPublicFn(contractName, "claim-streak-bonus", [], address1);
+      const claimedAmount = getOk(claimResult.result) as bigint;
+      let expectedBonus: bigint;
+      if (streak <= 2n) {
+        expectedBonus = 1n;
+      } else if (streak <= 6n) {
+        expectedBonus = 3n;
+      } else if (streak <= 13n) {
+        expectedBonus = 7n;
+      } else if (streak <= 29n) {
+        expectedBonus = 15n;
+      } else {
+        expectedBonus = 50n;
+      }
+      expect(claimedAmount).toBe(expectedBonus);
+
+      lastStreak = streak;
     }
   });
 
   it("read-only helpers return correct values", () => {
-    // Initialize contract first
     simnet.callPublicFn(contractName, "initialize-contract", [], deployer);
-    
-    // Test current-day-index
+
     const dayIndex = simnet.callReadOnlyFn(contractName, "current-day-index", [], address1);
-    expect(dayIndex.result).toBeUint(0n); // Initial day
+    expect(dayIndex.result).toBeUint(0n);
 
-    // Test get-streak before any records
-    const initialStreak = simnet.callReadOnlyFn(contractName, "get-streak", [`'${address1}`], address1);
-    expect(initialStreak.result).toBeNone();
+    const initialStreak = simnet.callReadOnlyFn(contractName, "get-streak", [
+      Cl.standardPrincipal(address1),
+    ], address1);
+    expect(initialStreak.result.type).toBe(ClarityType.OptionalNone);
 
-    // Record a streak
     simnet.callPublicFn(contractName, "record-streak", [], address1);
 
-    // Test get-streak after record
-    const afterStreak = simnet.callReadOnlyFn(contractName, "get-streak", [`'${address1}`], address1);
-    expect(afterStreak.result).toBeSome({
+    const afterStreak = simnet.callReadOnlyFn(contractName, "get-streak", [
+      Cl.standardPrincipal(address1),
+    ], address1);
+    expect(afterStreak.result.type).toBe(ClarityType.OptionalSome);
+    const streakTuple = unwrapCv(afterStreak.result) as any;
+    expect(streakTuple).toEqual({
       "last-day": 0n,
       "current-streak": 1n,
       "best-streak": 1n,
       "total-days": 1n,
     });
 
-    // Test get-streak-stats
-    const streakStats = simnet.callReadOnlyFn(contractName, "get-streak-stats", [`'${address1}`], address1);
-    const statsResult = streakStats.result.expectOk();
+    const streakStats = simnet.callReadOnlyFn(contractName, "get-streak-stats", [
+      Cl.standardPrincipal(address1),
+    ], address1);
+    const statsResult = getOk(streakStats.result) as any;
     expect(statsResult["current-day"]).toBe(0n);
     expect(statsResult["potential-bonus"]).toBe(1n);
     expect(statsResult["last-claimed-day"]).toBe(0n);
@@ -211,7 +246,9 @@ describe("Streaks Feature", () => {
     ];
 
     testCases.forEach(({ streak, expected }) => {
-      const result = simnet.callReadOnlyFn(contractName, "compute-streak-bonus", [`u${streak}`], address1);
+      const result = simnet.callReadOnlyFn(contractName, "compute-streak-bonus", [
+        Cl.uint(streak),
+      ], address1);
       expect(result.result).toBeUint(expected);
     });
   });

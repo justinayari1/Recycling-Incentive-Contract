@@ -8,6 +8,9 @@
 (define-constant err-minimum-threshold (err u106))
 (define-constant err-milestone-not-found (err u107))
 (define-constant err-milestone-already-achieved (err u108))
+(define-constant err-goal-not-found (err u2000))
+(define-constant err-goal-invalid (err u2001))
+(define-constant err-goal-already-reached (err u2002))
 
 (define-data-var contract-active bool true)
 (define-data-var total-recycled uint u0)
@@ -76,6 +79,17 @@
         highest-achieved: uint,
         total-milestones: uint,
         multiplier-active: bool,
+    }
+)
+
+(define-map user-goals
+    principal
+    {
+        target-total: uint,
+        start-total: uint,
+        created-at: uint,
+        reached: bool,
+        reached-at: uint,
     }
 )
 
@@ -591,6 +605,92 @@
     )
 )
 
+(define-public (set-recycling-goal (target-total uint))
+    (let (
+            (current-total (get-user-total-recycled tx-sender))
+            (timestamp (unwrap! (get-stacks-block-info? time (- stacks-block-height u1))
+                err-not-found
+            ))
+        )
+        (asserts! (var-get contract-active) err-owner-only)
+        (asserts! (> target-total current-total) err-goal-invalid)
+        (map-set user-goals tx-sender {
+            target-total: target-total,
+            start-total: current-total,
+            created-at: timestamp,
+            reached: false,
+            reached-at: u0,
+        })
+        (ok true)
+    )
+)
+
+(define-public (evaluate-recycling-goal)
+    (match (map-get? user-goals tx-sender)
+        goal (let (
+                (target (get target-total goal))
+                (start-total (get start-total goal))
+                (created-at (get created-at goal))
+                (current-total (get-user-total-recycled tx-sender))
+                (reached-flag (get reached goal))
+                (stored-reached-at (get reached-at goal))
+                (is-reached (>= current-total target))
+                (timestamp (unwrap! (get-stacks-block-info? time (- stacks-block-height u1))
+                    err-not-found
+                ))
+            )
+            (if (and is-reached (not reached-flag))
+                (begin
+                    (map-set user-goals tx-sender {
+                        target-total: target,
+                        start-total: start-total,
+                        created-at: created-at,
+                        reached: true,
+                        reached-at: timestamp,
+                    })
+                    (ok {
+                        target-total: target,
+                        current-total: current-total,
+                        reached: true,
+                        reached-at: timestamp,
+                    })
+                )
+                (ok {
+                    target-total: target,
+                    current-total: current-total,
+                    reached: reached-flag,
+                    reached-at: stored-reached-at,
+                })
+            )
+        )
+        err-goal-not-found
+    )
+)
+
+(define-read-only (get-recycling-goal (user principal))
+    (ok (map-get? user-goals user))
+)
+
+(define-read-only (get-recycling-goal-progress (user principal))
+    (match (map-get? user-goals user)
+        goal (let (
+                (target (get target-total goal))
+                (current-total (get-user-total-recycled user))
+                (remaining (if (> target current-total)
+                    (- target current-total)
+                    u0
+                ))
+            )
+            (ok (some {
+                target-total: target,
+                current-total: current-total,
+                remaining: remaining,
+            }))
+        )
+        (ok none)
+    )
+)
+
 ;; --------------------------------
 ;; Streaks/Consistency Reward Module (Clarity v3)
 ;; --------------------------------
@@ -616,7 +716,10 @@
 )
 
 (define-read-only (current-day-index)
-    (/ stacks-block-height BLOCKS-PER-DAY)
+    (if (> stacks-block-height u0)
+        (/ (- stacks-block-height u1) BLOCKS-PER-DAY)
+        u0
+    )
 )
 
 (define-read-only (get-streak (user principal))
@@ -624,49 +727,58 @@
 )
 
 (define-read-only (compute-streak-bonus (streak uint))
-    (if (<= streak u2) u1
-        (if (<= streak u6) u3
-            (if (<= streak u13) u7
-                (if (<= streak u29) u15 u50)
+    (if (<= streak u2)
+        u1
+        (if (<= streak u6)
+            u3
+            (if (<= streak u13)
+                u7
+                (if (<= streak u29)
+                    u15
+                    u50
+                )
             )
         )
     )
 )
 
 (define-public (record-streak)
-    (let (
-            (today (current-day-index))
-        )
+    (let ((today (current-day-index)))
         (asserts! (var-get contract-active) err-owner-only)
         (match (map-get? user-streaks tx-sender)
-            streak
-                (let (
-                        (last (get last-day streak))
-                        (cur (get current-streak streak))
-                        (best (get best-streak streak))
-                        (total (get total-days streak))
-                        (delta (- today last))
-                    )
-                    (asserts! (not (is-eq delta u0)) ERR-STREAK-ALREADY-RECORDED)
-                    (let (
-                            (new-cur (if (is-eq delta u1) (+ cur u1) u1))
-                            (new-best (if (> new-cur best) new-cur best))
-                            (new-total (+ total u1))
-                        )
-                        (map-set user-streaks tx-sender {
-                            last-day: today,
-                            current-streak: new-cur,
-                            best-streak: new-best,
-                            total-days: new-total,
-                        })
-                        (ok {
-                            day: today,
-                            current-streak: new-cur,
-                            best-streak: new-best,
-                            total-days: new-total,
-                        })
-                    )
+            streak (let (
+                    (last (get last-day streak))
+                    (cur (get current-streak streak))
+                    (best (get best-streak streak))
+                    (total (get total-days streak))
+                    (delta (- today last))
                 )
+                (asserts! (not (is-eq delta u0)) ERR-STREAK-ALREADY-RECORDED)
+                (let (
+                        (new-cur (if (is-eq delta u1)
+                            (+ cur u1)
+                            u1
+                        ))
+                        (new-best (if (> new-cur best)
+                            new-cur
+                            best
+                        ))
+                        (new-total (+ total u1))
+                    )
+                    (map-set user-streaks tx-sender {
+                        last-day: today,
+                        current-streak: new-cur,
+                        best-streak: new-best,
+                        total-days: new-total,
+                    })
+                    (ok {
+                        day: today,
+                        current-streak: new-cur,
+                        best-streak: new-best,
+                        total-days: new-total,
+                    })
+                )
+            )
             (begin
                 (map-set user-streaks tx-sender {
                     last-day: today,
@@ -686,30 +798,31 @@
 )
 
 (define-public (claim-streak-bonus)
-    (let (
-            (today (current-day-index))
-        )
+    (let ((today (current-day-index)))
         (asserts! (var-get contract-active) err-owner-only)
         (match (map-get? user-streaks tx-sender)
-            streak
-                (let (
-                        (claim-data (map-get? streak-claims tx-sender))
-                        (last-claimed (match claim-data
-                            data (get last-claimed-day data)
-                            u0
-                        ))
-                        (streak-len (get current-streak streak))
-                        (current-balance (get-user-balance tx-sender))
-                    )
-                    (asserts! (not (is-eq last-claimed today)) ERR-STREAK-ALREADY-CLAIMED)
-                    (let ((amount (compute-streak-bonus streak-len)))
-                        (asserts! (> amount u0) ERR-STREAK-NON-ELIGIBLE)
-                        (map-set user-balances tx-sender (+ current-balance amount))
-                        (map-set streak-claims tx-sender { last-claimed-day: today })
-                        (var-set total-rewards-issued (+ (var-get total-rewards-issued) amount))
-                        (ok amount)
-                    )
+            streak (let (
+                    (claim-data (map-get? streak-claims tx-sender))
+                    (last-claimed (match claim-data
+                        data (get last-claimed-day data)
+                        u4294967295
+                    ))
+                    (streak-len (get current-streak streak))
+                    (current-balance (get-user-balance tx-sender))
                 )
+                (asserts! (not (is-eq last-claimed today))
+                    ERR-STREAK-ALREADY-CLAIMED
+                )
+                (let ((amount (compute-streak-bonus streak-len)))
+                    (asserts! (> amount u0) ERR-STREAK-NON-ELIGIBLE)
+                    (map-set user-balances tx-sender (+ current-balance amount))
+                    (map-set streak-claims tx-sender { last-claimed-day: today })
+                    (var-set total-rewards-issued
+                        (+ (var-get total-rewards-issued) amount)
+                    )
+                    (ok amount)
+                )
+            )
             ERR-STREAK-NON-ELIGIBLE
         )
     )
@@ -733,4 +846,138 @@
             ),
         })
     )
+)
+
+(define-constant err-item-not-found (err u3001))
+(define-constant err-insufficient-inventory (err u3002))
+(define-constant err-invalid-quantity (err u3003))
+
+(define-data-var next-reward-item-id uint u1)
+(define-data-var next-redemption-id uint u1)
+
+(define-map reward-items
+    uint
+    {
+        name: (string-ascii 40),
+        cost: uint,
+        inventory: uint,
+    }
+)
+
+(define-map user-redemptions
+    {
+        user: principal,
+        redemption-id: uint,
+    }
+    {
+        item-id: uint,
+        quantity: uint,
+        total-cost: uint,
+        timestamp: uint,
+    }
+)
+
+(define-public (create-reward-item
+        (name (string-ascii 40))
+        (cost uint)
+        (inventory uint)
+    )
+    (let ((id (var-get next-reward-item-id)))
+        (asserts! (is-contract-owner) err-owner-only)
+        (asserts! (> cost u0) err-invalid-amount)
+        (map-set reward-items id {
+            name: name,
+            cost: cost,
+            inventory: inventory,
+        })
+        (var-set next-reward-item-id (+ id u1))
+        (ok id)
+    )
+)
+
+(define-public (update-reward-item
+        (item-id uint)
+        (cost uint)
+        (inventory uint)
+    )
+    (begin
+        (asserts! (is-contract-owner) err-owner-only)
+        (asserts! (> cost u0) err-invalid-amount)
+        (match (map-get? reward-items item-id)
+            item (begin
+                (map-set reward-items item-id {
+                    name: (get name item),
+                    cost: cost,
+                    inventory: inventory,
+                })
+                (ok true)
+            )
+            err-item-not-found
+        )
+    )
+)
+
+(define-public (redeem-reward-item
+        (item-id uint)
+        (quantity uint)
+    )
+    (let ((q quantity))
+        (asserts! (var-get contract-active) err-owner-only)
+        (asserts! (> q u0) err-invalid-quantity)
+        (match (map-get? reward-items item-id)
+            item (let (
+                    (cost (get cost item))
+                    (stock (get inventory item))
+                    (total (* cost q))
+                    (balance (get-user-balance tx-sender))
+                    (rid (var-get next-redemption-id))
+                    (timestamp (unwrap!
+                        (get-stacks-block-info? time (- stacks-block-height u1))
+                        err-not-found
+                    ))
+                )
+                (asserts! (>= stock q) err-insufficient-inventory)
+                (asserts! (>= balance total) err-insufficient-balance)
+                (map-set reward-items item-id {
+                    name: (get name item),
+                    cost: cost,
+                    inventory: (- stock q),
+                })
+                (map-set user-balances tx-sender (- balance total))
+                (map-set user-redemptions {
+                    user: tx-sender,
+                    redemption-id: rid,
+                } {
+                    item-id: item-id,
+                    quantity: q,
+                    total-cost: total,
+                    timestamp: timestamp,
+                })
+                (var-set next-redemption-id (+ rid u1))
+                (ok rid)
+            )
+            err-item-not-found
+        )
+    )
+)
+
+(define-read-only (get-reward-item (item-id uint))
+    (ok (map-get? reward-items item-id))
+)
+
+(define-read-only (get-redemption-details
+        (user principal)
+        (redemption-id uint)
+    )
+    (ok (map-get? user-redemptions {
+        user: user,
+        redemption-id: redemption-id,
+    }))
+)
+
+(define-read-only (get-catalog-stats)
+    (ok {
+        next-item-id: (var-get next-reward-item-id),
+        next-redemption-id: (var-get next-redemption-id),
+    })
 )
